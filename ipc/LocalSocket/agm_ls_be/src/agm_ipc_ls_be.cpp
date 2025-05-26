@@ -8,6 +8,7 @@
 #include "agm_ipc_ls_be.h"
 #include "ipc_common.h"
 #include "utils.h"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <sys/socket.h>
@@ -42,29 +43,30 @@ int read_check(int socket, void *buff, size_t size) {
 
 AgmIpcLsBackend::~AgmIpcLsBackend() { stop(); }
 
-void cleanupFinishedThreads(std::vector<std::thread> &clientThreads) {
-    for (auto &thread : clientThreads) {
-        if (thread.joinable()) {
-            thread.join();
-        }
-    }
-    clientThreads.clear();
-}
-
 void AgmIpcLsBackend::start() {
     sockaddr_un backendAddr = {};
     int frontendSocket = 0;
     sockaddr_un cbBackendAddr = {};
     int cbFrontEndSocket = 0;
+    int localBackendSocket = -1;
+    int localCbBackendSocket = -1;
 
-    // Create a UNIX domain socket
-    backendSocket = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (backendSocket == -1) {
+    {
+        std::lock_guard<std::mutex> lock(threadMutex);
+        if (stopping) {
+            AGM_LOGI("Backend start skipped: stopping");
+            goto end;
+        }
+    }
+
+    // Create UNIX domain sockets locally before publishing them to stop().
+    localBackendSocket = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (localBackendSocket == -1) {
         AGM_LOGE("Failed to create Agm Back end socket");
         goto end;
     }
-    cbBackendSocket = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (cbBackendSocket == -1) {
+    localCbBackendSocket = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (localCbBackendSocket == -1) {
         AGM_LOGE("Failed to create Agm Callback Back end socket");
         goto end;
     }
@@ -77,9 +79,8 @@ void AgmIpcLsBackend::start() {
     unlink(AGM_SOCKET_PATH);
 
     // Bind the socket to the file path
-    if (bind(backendSocket, (sockaddr *)&backendAddr, sizeof(backendAddr)) ==
-        -1) {
-        close(backendSocket);
+    if (bind(localBackendSocket, (sockaddr *)&backendAddr,
+             sizeof(backendAddr)) == -1) {
         AGM_LOGE("Failed to bind Agm Back end socket");
         goto end;
     }
@@ -91,66 +92,181 @@ void AgmIpcLsBackend::start() {
 
     unlink(AGM_CB_SOCKET_PATH);
 
-    if (bind(cbBackendSocket, (sockaddr *)&cbBackendAddr,
+    if (bind(localCbBackendSocket, (sockaddr *)&cbBackendAddr,
              sizeof(cbBackendAddr)) == -1) {
-        close(cbBackendSocket);
         AGM_LOGE("Failed to bind Agm Callback Back end socket");
         goto end;
     }
 
     // Start listening for connections
-    if (listen(backendSocket, 5) == -1) {
-        close(backendSocket);
+    if (listen(localBackendSocket, 5) == -1) {
         AGM_LOGE("Failed to listen on socket");
         goto end;
     }
-    if (listen(cbBackendSocket, 5) == -1) {
-        close(cbBackendSocket);
+    if (listen(localCbBackendSocket, 5) == -1) {
         AGM_LOGE("Failed to listen on callback socket");
         goto end;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(threadMutex);
+        if (stopping) {
+            AGM_LOGI("Backend start aborted before socket publish: stopping");
+            goto end;
+        }
+        backendSocket = localBackendSocket;
+        cbBackendSocket = localCbBackendSocket;
+        localBackendSocket = -1;
+        localCbBackendSocket = -1;
+        clientCleanupThread =
+            std::thread(&AgmIpcLsBackend::cleanupClientThreads, this);
     }
 
     AGM_LOGI("IPC Back end listening on %s", AGM_SOCKET_PATH);
     AGM_LOGI("IPC Callback Back end listening on %s", AGM_CB_SOCKET_PATH);
 
     while (true) {
-        frontendSocket = accept(backendSocket, nullptr, nullptr);
+        int listenSocket = -1;
+        int cbListenSocket = -1;
+        {
+            std::lock_guard<std::mutex> lock(threadMutex);
+            if (stopping)
+                break;
+            listenSocket = backendSocket;
+            cbListenSocket = cbBackendSocket;
+        }
+
+        frontendSocket = accept(listenSocket, nullptr, nullptr);
         if (frontendSocket == -1) {
+            std::lock_guard<std::mutex> lock(threadMutex);
+            if (stopping)
+                break;
             AGM_LOGE("Failed to accept Agm Back end socket");
             continue;
         }
-        cbFrontEndSocket = accept(cbBackendSocket, nullptr, nullptr);
+        cbFrontEndSocket = accept(cbListenSocket, nullptr, nullptr);
         if (cbFrontEndSocket == -1) {
+            close(frontendSocket);
+            std::lock_guard<std::mutex> lock(threadMutex);
+            if (stopping)
+                break;
             AGM_LOGE("Failed to accept Agm callback Back end socket");
             continue;
         }
 
         AGM_LOGI("New client connected");
 
-        std::lock_guard<std::mutex> lock(threadMutex);
-        clientThreads.emplace_back(&AgmIpcLsBackend::handleClient, this,
-                                   frontendSocket, cbFrontEndSocket);
-        cleanupFinishedThreads(clientThreads);
+        {
+            std::lock_guard<std::mutex> lock(threadMutex);
+            if (stopping) {
+                close(frontendSocket);
+                close(cbFrontEndSocket);
+                break;
+            }
+            auto threadDone = std::make_shared<std::atomic_bool>(false);
+            clientSockets.emplace_back(frontendSocket, cbFrontEndSocket);
+            clientThreads.push_back(
+                {std::thread(&AgmIpcLsBackend::handleClient, this,
+                             frontendSocket, cbFrontEndSocket, threadDone),
+                 threadDone});
+        }
     }
 end:
+    if (localBackendSocket != -1 || localCbBackendSocket != -1) {
+        if (localBackendSocket != -1)
+            close(localBackendSocket);
+        if (localCbBackendSocket != -1)
+            close(localCbBackendSocket);
+        unlink(AGM_SOCKET_PATH);
+        unlink(AGM_CB_SOCKET_PATH);
+    }
     return;
 }
 
 void AgmIpcLsBackend::stop() {
-    if (backendSocket != -1) {
-        close(backendSocket);
-        unlink(AGM_SOCKET_PATH);
+    int listenSocket = -1;
+    int cbListenSocket = -1;
+    std::thread cleanupThread;
+
+    {
+        std::lock_guard<std::mutex> lock(threadMutex);
+        stopping = true;
+        listenSocket = backendSocket;
+        cbListenSocket = cbBackendSocket;
         backendSocket = -1;
-    }
-    if (cbBackendSocket != -1) {
-        close(cbBackendSocket);
-        unlink(AGM_CB_SOCKET_PATH);
         cbBackendSocket = -1;
+        for (const auto &socketPair : clientSockets) {
+            shutdown(socketPair.first, SHUT_RDWR);
+            shutdown(socketPair.second, SHUT_RDWR);
+        }
+        cleanupThread = std::move(clientCleanupThread);
     }
-    cleanupFinishedThreads(clientThreads);
+
+    if (listenSocket != -1) {
+        shutdown(listenSocket, SHUT_RDWR);
+        close(listenSocket);
+        unlink(AGM_SOCKET_PATH);
+    }
+    if (cbListenSocket != -1) {
+        shutdown(cbListenSocket, SHUT_RDWR);
+        close(cbListenSocket);
+        unlink(AGM_CB_SOCKET_PATH);
+    }
+
+    threadCondition.notify_all();
+    if (cleanupThread.joinable()) {
+        AGM_LOGI("Stopping backend: waiting for client thread reaper");
+        cleanupThread.join();
+        AGM_LOGI("Stopping backend: client thread reaper joined");
+    }
 }
 
-void AgmIpcLsBackend::handleClient(int frontendSocket, int cbFrontEndSocket) {
+void AgmIpcLsBackend::cleanupClientThreads() {
+    while (true) {
+        std::vector<std::thread> threadsToJoin;
+
+        {
+            std::unique_lock<std::mutex> lock(threadMutex);
+            threadCondition.wait(lock, [this] {
+                return stopping || std::any_of(
+                                      clientThreads.begin(), clientThreads.end(),
+                                      [](const ClientThread &clientThread) {
+                                          return clientThread.done->load();
+                                      });
+            });
+
+            for (auto it = clientThreads.begin(); it != clientThreads.end();) {
+                if (stopping || it->done->load()) {
+                    threadsToJoin.emplace_back(std::move(it->thread));
+                    it = clientThreads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        if (!threadsToJoin.empty()) {
+            AGM_LOGI("Client thread reaper: joining %zu client thread(s)",
+                     threadsToJoin.size());
+        }
+        for (auto &thread : threadsToJoin) {
+            if (thread.joinable())
+                thread.join();
+        }
+        if (!threadsToJoin.empty()) {
+            AGM_LOGI("Client thread reaper: joined %zu client thread(s)",
+                     threadsToJoin.size());
+        }
+
+        std::lock_guard<std::mutex> lock(threadMutex);
+        if (stopping)
+            return;
+    }
+}
+
+void AgmIpcLsBackend::handleClient(
+    int frontendSocket, int cbFrontEndSocket,
+    std::shared_ptr<std::atomic_bool> threadDone) {
     IPCHeader header = {};
     ssize_t bytesRead = 0;
     char *payload = nullptr;
@@ -158,9 +274,8 @@ void AgmIpcLsBackend::handleClient(int frontendSocket, int cbFrontEndSocket) {
 
     while (true) {
         bytesRead = read_check(frontendSocket, &header, sizeof(header));
-        if (bytesRead <= 0) {
-            break; // Client disconnected
-        }
+        if (bytesRead != sizeof(header))
+            break; // Client disconnected or incomplete header
 
         payloadSize = header.totalLength - sizeof(header);
         if (payloadSize > 0) {
@@ -170,7 +285,7 @@ void AgmIpcLsBackend::handleClient(int frontendSocket, int cbFrontEndSocket) {
                 goto end;
             }
             bytesRead = read_check(frontendSocket, payload, payloadSize);
-            if (bytesRead <= 0) {
+            if (bytesRead != payloadSize) {
                 goto end;
             }
         }
@@ -349,9 +464,19 @@ void AgmIpcLsBackend::handleClient(int frontendSocket, int cbFrontEndSocket) {
 end:
     if (payload)
         free(payload);
+    {
+        std::lock_guard<std::mutex> lock(threadMutex);
+        clientSockets.erase(
+            std::remove(clientSockets.begin(), clientSockets.end(),
+                        std::make_pair(frontendSocket, cbFrontEndSocket)),
+            clientSockets.end());
+    }
     AGM_LOGI("Client disconnected");
     close(frontendSocket);
     close(cbFrontEndSocket);
+    threadDone->store(true);
+    AGM_LOGI("Client worker finished: signaled reaper");
+    threadCondition.notify_one();
 }
 
 #define CHECK_PAYLOAD_ADDR(payload, pEnd)                                      \

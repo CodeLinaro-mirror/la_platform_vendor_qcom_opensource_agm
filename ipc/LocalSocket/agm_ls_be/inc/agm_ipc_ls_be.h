@@ -5,22 +5,39 @@
 
 #include "agm_ls_be_wrapper.h"
 #include <agm/agm_api.h>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // AgmIpcLsBackend class: Handles socket communication and AGM API execution
 class AgmIpcLsBackend {
   private:
+    struct ClientThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic_bool> done;
+    };
+
     int backendSocket;
     int cbBackendSocket;
-    std::vector<std::thread> clientThreads;
-    std::mutex threadMutex;
     AgmLsBackend agmLsBeWrapper;
+    std::vector<ClientThread> clientThreads;
+    std::vector<std::pair<int, int>> clientSockets;
+    std::mutex threadMutex;
+    std::condition_variable threadCondition;
+    std::thread clientCleanupThread;
+    bool stopping = false;
 
     // Handle a single client connection
-    void handleClient(int clientSocket, int cbClientSocket);
+    void handleClient(int clientSocket, int cbClientSocket,
+                      std::shared_ptr<std::atomic_bool> threadDone);
+
+    // Reap completed client threads while the backend is running
+    void cleanupClientThreads();
 
     // Process individual requests based on opcode
     void ipc_agm_aif_set_media_config(int clientSocket, const char *payload,
