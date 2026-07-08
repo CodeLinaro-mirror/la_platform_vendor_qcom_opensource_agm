@@ -84,7 +84,12 @@ static struct aif* aif_obj_create(struct session_obj *sess_obj __unused, int aif
         goto done;
     }
     aif_obj->aif_id = aif_id;
+    pthread_mutex_lock(&dev_obj->lock);
     aif_obj->dev_obj = dev_obj;
+    dev_obj->refcnt.aif++;
+    AGM_LOGI("aif_obj_create: device %s aif_ref=%d\n",
+             dev_obj->name, dev_obj->refcnt.aif);
+    pthread_mutex_unlock(&dev_obj->lock);
 
 done:
     return aif_obj;
@@ -218,6 +223,24 @@ static void aif_free(struct aif *aif_obj)
 {
     metadata_free(&aif_obj->sess_aif_meta);
     free(aif_obj->params);
+    if (aif_obj->dev_obj) {
+        pthread_mutex_lock(&aif_obj->dev_obj->lock);
+        aif_obj->dev_obj->refcnt.aif--;
+        AGM_LOGI("aif_free: device %s aif_ref=%d\n",
+                 aif_obj->dev_obj->name, aif_obj->dev_obj->refcnt.aif);
+        if (aif_obj->dev_obj->refcnt.aif == 0 &&
+                aif_obj->dev_obj->metadata.gkv.num_kvs > 0) {
+            /* Safety net: device_set_metadata(empty) was either never
+             * called or was skipped (refcnt.aif was still > 1 at that time).
+             * Clear the metadata now so the next user starts clean. */
+            AGM_LOGI("aif_free: clearing device metadata for %s\n",
+                     aif_obj->dev_obj->name);
+            metadata_free(&aif_obj->dev_obj->metadata);
+            memset(&aif_obj->dev_obj->metadata, 0,
+                   sizeof(aif_obj->dev_obj->metadata));
+        }
+        pthread_mutex_unlock(&aif_obj->dev_obj->lock);
+    }
     free(aif_obj);
 }
 

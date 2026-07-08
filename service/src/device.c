@@ -703,18 +703,23 @@ int device_set_metadata(struct device_obj *dev_obj, uint32_t size,
    struct agm_meta_data_gsl temp = {0};
 
    pthread_mutex_lock(&dev_obj->lock);
-   /* If device is still open by other sessions, don't wipe the GKV.
-    * Clearing metadata while other sessions rely on it causes
-    * gsl_get_tags_with_module_info() to fail with -ENODEV. */
    ret = metadata_copy(&temp, size, metadata);
    if (ret) {
        AGM_LOGE("copy meta data failed rst %d\n", ret);
        goto done;
    }
-   if (dev_obj->refcnt.open > 0 && temp.gkv.num_kvs == 0) {
+   /*
+    * Skip clearing GKV only when another session still holds an aif_obj
+    * for this device (refcnt.aif > 1).  When refcnt.aif == 1 the caller
+    * is the sole remaining user and the metadata can be cleared now.
+    * As a safety net, aif_free() also clears metadata when refcnt.aif
+    * reaches zero (covers paths where device_set_metadata(empty) is never
+    * called, e.g. direct session_close without a prior disconnect).
+    */
+   if (dev_obj->refcnt.aif > 1 && temp.gkv.num_kvs == 0) {
        AGM_LOGI("device_set_metadata: skip clearing GKV, "
-                "device %s still in use (refcnt=%d)\n",
-                dev_obj->name, dev_obj->refcnt.open);
+                "device %s still referenced by other sessions (aif_ref=%d)\n",
+                dev_obj->name, dev_obj->refcnt.aif);
        goto done;
    }
    metadata_free(&dev_obj->metadata);

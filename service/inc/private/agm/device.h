@@ -100,6 +100,7 @@ struct refcount {
     int open;
     int prepare;
     int start;
+    int aif; /* #sessions with an aif_obj referencing this device */
 };
 
 enum device_state {
