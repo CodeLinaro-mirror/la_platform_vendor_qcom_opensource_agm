@@ -46,8 +46,10 @@ Return<int32_t> AGMCallback::event_callback(uint32_t session_id,
                                 const hidl_vec<AgmEventCbParams>& event_params,
                                 uint64_t clbk_data) {
     ALOGV("%s called \n", __func__);
-    ClntClbk *cl_clbk_data;
-    cl_clbk_data = (ClntClbk *) clbk_data;
+    // A stale cookie means the callback was already unregistered.
+    std::shared_ptr<ClntClbk> cl_clbk_data = acquire_clnt_clbk(clbk_data);
+    if (!cl_clbk_data)
+        return int32_t {};
     struct agm_event_cb_params *event_params_l = NULL;
     event_params_l = (struct agm_event_cb_params*) calloc(1,
                      (sizeof(struct agm_event_cb_params) +
@@ -75,8 +77,10 @@ Return<int32_t> AGMCallback::event_callback_rw_done(uint32_t session_id,
                                 const hidl_vec<AgmReadWriteEventCbParams>& event_params,
                                 uint64_t clbk_data) {
     ALOGV("%s called \n", __func__);
-    ClntClbk *cl_clbk_data;
-    cl_clbk_data = (ClntClbk *) clbk_data;
+    // A stale cookie means the callback was already unregistered.
+    std::shared_ptr<ClntClbk> cl_clbk_data = acquire_clnt_clbk(clbk_data);
+    if (!cl_clbk_data)
+        return int32_t {};
     struct agm_event_cb_params *event_params_l = NULL;
     struct agm_event_read_write_done_payload rw_payload;
     const native_handle *allochandle = nullptr;

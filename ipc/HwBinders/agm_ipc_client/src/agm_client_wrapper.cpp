@@ -43,6 +43,7 @@
 
 #include <agm/agm_api.h>
 #include <mutex>
+#include <unordered_map>
 #include "AGMCallback.h"
 
 using android::hardware::Return;
@@ -65,19 +66,80 @@ sp<IAGMCallback> ClbkBinder = NULL;
 static list_declare(client_clbk_data_list);
 static pthread_mutex_t clbk_data_list_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::mutex agm_session_register_cb_mutex;
+// Keep callback objects alive independently of Binder's queued cookie values.
+static std::mutex clnt_clbk_registry_mutex;
+static std::unordered_map<uint64_t, std::shared_ptr<ClntClbk>> clnt_clbk_registry;
+static uint64_t next_clnt_clbk_cookie = 1;
 
 struct client_cb_data {
    struct listnode node;
    uint64_t data;
 };
 
+// Copying the shared_ptr keeps the callback context alive during dispatch.
+std::shared_ptr<ClntClbk> acquire_clnt_clbk(uint64_t cookie)
+{
+    std::lock_guard<std::mutex> lock(clnt_clbk_registry_mutex);
+    auto it = clnt_clbk_registry.find(cookie);
+    return it == clnt_clbk_registry.end() ? nullptr : it->second;
+}
+
+// Register a stable cookie instead of exposing a C++ object address to HIDL.
+uint64_t register_clnt_clbk(const std::shared_ptr<ClntClbk>& callback)
+{
+    std::lock_guard<std::mutex> lock(clnt_clbk_registry_mutex);
+    const uint64_t first_cookie = next_clnt_clbk_cookie;
+    uint64_t cookie = first_cookie;
+    do {
+        if (cookie != 0 && clnt_clbk_registry.find(cookie) == clnt_clbk_registry.end()) {
+            next_clnt_clbk_cookie = cookie == UINT64_MAX ? 1 : cookie + 1;
+            clnt_clbk_registry.emplace(cookie, callback);
+            return cookie;
+        }
+        cookie = cookie == UINT64_MAX ? 1 : cookie + 1;
+    } while (cookie != first_cookie);
+    return 0;
+}
+
+// Remove the cookie; any in-progress callback keeps its shared_ptr copy.
+void remove_clnt_clbk(uint64_t cookie)
+{
+    std::lock_guard<std::mutex> lock(clnt_clbk_registry_mutex);
+    clnt_clbk_registry.erase(cookie);
+}
+
+// Drop local registrations after service death; active callbacks keep their shared_ptr.
+static void clear_clnt_clbks()
+{
+    struct listnode *node = NULL, *tempnode = NULL;
+    pthread_mutex_lock(&clbk_data_list_lock);
+    list_for_each_safe(node, tempnode, &client_clbk_data_list) {
+        auto *cb_data = node_to_item(node, struct client_cb_data, node);
+        list_remove(node);
+        free(cb_data);
+    }
+    pthread_mutex_unlock(&clbk_data_list_lock);
+
+    // Erasing the registry rejects callbacks that arrive after service death.
+    std::lock_guard<std::mutex> lock(clnt_clbk_registry_mutex);
+    clnt_clbk_registry.clear();
+}
+
 void server_death_notifier::serviceDied(uint64_t cookie,
                    const android::wp<::android::hidl::base::V1_0::IBase>& who __unused)
 {
     ALOGE("%s : AGM Service died ,cookie : %llu",__func__, (unsigned long long)cookie);
-    agm_server_died = true;
-    if (cb_ != NULL)
-        cb_(cookie_);
+    agm_service_crash_cb crash_cb;
+    uint64_t crash_cookie;
+    {
+        std::lock_guard<std::mutex> lock(agm_session_register_cb_mutex);
+        agm_server_died = true;
+        clear_clnt_clbks();
+        crash_cb = cb_;
+        crash_cookie = cookie_;
+    }
+    if (crash_cb != NULL)
+        crash_cb(crash_cookie);
 }
 
 android::sp<IAGM> get_agm_server() {
@@ -722,8 +784,6 @@ int agm_session_register_cb(uint32_t session_id, agm_event_cb cb,
            session_id, evt_type, client_data);
     int32_t ret = 0;
     if (!agm_server_died) {
-        ClntClbk *cl_clbk_data = NULL;
-        uint64_t cl_clbk_data_add = 0;
         android::sp<IAGM> agm_client = get_agm_server();
         if (!ClbkBinder)
             ClbkBinder = new AGMCallback();
@@ -733,41 +793,64 @@ int agm_session_register_cb(uint32_t session_id, agm_event_cb cb,
             return ret;
         }
         if (cb != NULL) {
-            cl_clbk_data = new ClntClbk(session_id, cb, evt_type, client_data);
+            // Keep the context alive through registration and later callbacks.
+            auto cl_clbk_data =
+                std::make_shared<ClntClbk>(session_id, cb, evt_type, client_data);
+            uint64_t cookie = register_clnt_clbk(cl_clbk_data);
+            if (!cookie)
+                return -ENOMEM;
             struct client_cb_data *cb_data = (struct client_cb_data *)calloc(1, sizeof(struct client_cb_data));
             if (!cb_data) {
-                delete cl_clbk_data;
+                remove_clnt_clbk(cookie);
                 return -ENOMEM;
             }
-            cl_clbk_data_add = (uint64_t) cl_clbk_data;
+            cb_data->data = cookie;
             pthread_mutex_lock(&clbk_data_list_lock);
-            cb_data->data = cl_clbk_data_add;
             list_add_tail(&client_clbk_data_list, &cb_data->node);
             pthread_mutex_unlock(&clbk_data_list_lock);
+            // Only expose the cookie to the server; never expose the object address.
+            ret = agm_client->ipc_agm_session_register_callback(session_id, evt_type,
+                                                                  cookie, (uint64_t)client_data);
+            if (ret) {
+                pthread_mutex_lock(&clbk_data_list_lock);
+                list_remove(&cb_data->node);
+                pthread_mutex_unlock(&clbk_data_list_lock);
+                remove_clnt_clbk(cookie);
+                free(cb_data);
+            }
+            return ret;
         } else {
-            struct listnode *node = NULL, *tempnode = NULL;
+            uint64_t cookie = 0;
             struct client_cb_data *cb_data = NULL;
+            struct listnode *node = NULL, *tempnode = NULL;
+            std::shared_ptr<ClntClbk> cl_clbk_data;
+            bool matched = false;
             pthread_mutex_lock(&clbk_data_list_lock);
             list_for_each_safe(node, tempnode, &client_clbk_data_list) {
                 cb_data = node_to_item(node, struct client_cb_data, node);
-                cl_clbk_data = (ClntClbk *) cb_data->data;
-                if ((cl_clbk_data->session_id == session_id) &&
-                    (cl_clbk_data->event == evt_type) &&
-                    (cl_clbk_data->clnt_data == client_data)) {
-                    list_remove(node);
-                    delete cl_clbk_data;
-                    cl_clbk_data = NULL;
-                    free(cb_data);
+                cl_clbk_data = acquire_clnt_clbk(cb_data->data);
+                if (cl_clbk_data && cl_clbk_data->session_id == session_id &&
+                    cl_clbk_data->event == evt_type && cl_clbk_data->clnt_data == client_data) {
+                    cookie = cb_data->data;
+                    matched = true;
                     break;
                 }
             }
             pthread_mutex_unlock(&clbk_data_list_lock);
+            if (!matched)
+                return -ENOENT;
+            // Let the server unregister first; remove local state only on success.
+            ret = agm_client->ipc_agm_session_register_callback(session_id, evt_type, 0,
+                                                                  (uint64_t)client_data);
+            if (!ret) {
+                pthread_mutex_lock(&clbk_data_list_lock);
+                list_remove(node);
+                pthread_mutex_unlock(&clbk_data_list_lock);
+                remove_clnt_clbk(cookie);
+                free(cb_data);
+            }
+            return ret;
         }
-        int ret = agm_client->ipc_agm_session_register_callback(
-                                                        session_id,
-                                                        evt_type,
-                                                        cl_clbk_data_add,
-                                                        (uint64_t )client_data);
         return ret;
     }
     return -EINVAL;

@@ -33,6 +33,8 @@
 #include <hidl/MQDescriptor.h>
 #include <hidl/Status.h>
 #include <agm/agm_api.h>
+#include <memory>
+#include <mutex>
 
 
 using AgmMediaConfig = ::vendor::qti::hardware::AGMIPC::V1_0::AgmMediaConfig;
@@ -130,6 +132,10 @@ class ClntClbk
         return event;
     }
 };
+
+std::shared_ptr<ClntClbk> acquire_clnt_clbk(uint64_t cookie);
+uint64_t register_clnt_clbk(const std::shared_ptr<ClntClbk>& callback);
+void remove_clnt_clbk(uint64_t cookie);
 
 namespace vendor {
 namespace qti {
