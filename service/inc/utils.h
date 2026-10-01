@@ -71,39 +71,14 @@
 #ifdef USE_CLOG
 #include <clog.h>
 #include <clog_ids.h>
+#undef ON
+#undef OFF
 
-#define AGM_CLOG_CONTEXT_ID CLOG_LCTX_SERV
-#define AGM_CLOG_APP_NAME "AGM"
-#define AGM_CLOG_CONTEXT_NAME "SERV"
-#define AGM_CLOG_CONTEXT_DESC "AGM Service Core"
-
-static inline clog_context_t agm_get_clog_context(void)
-{
-    static clog_context_t agm_clog_ctx = NULL;
-    static int agm_clog_init_done = 0;
-
-    if (!agm_clog_init_done) {
-        if (CLOG_IS_INITIALIZED() != CLOG_RETURN_TRUE)
-            CLOG_REGISTER_LIBRARY();
-
-        if (CLOG_IS_INITIALIZED() == CLOG_RETURN_TRUE) {
-            agm_clog_ctx = CLOG_REGISTER_CONTEXT(AGM_CLOG_CONTEXT_ID,
-                                                 AGM_CLOG_CONTEXT_NAME,
-                                                 AGM_CLOG_CONTEXT_DESC,
-                                                 CLOG_DIAG_SSID_NOT_AVAILABLE,
-                                                 AGM_CLOG_APP_NAME,
-                                                 AGM_CLOG_APP_NAME);
-        }
-        agm_clog_init_done = 1;
-    }
-
-    return agm_clog_ctx;
-}
+extern clog_context_t agmClogContext;
 
 #define AGM_CLOG_WRAPPER(clog_fn, alog_fn, arg, ...) do { \
-    clog_context_t _ctx = agm_get_clog_context(); \
-    if (_ctx) \
-        clog_fn(_ctx, "%s: %d " arg, __func__, __LINE__, ##__VA_ARGS__); \
+    if (agmClogContext) \
+        clog_fn(agmClogContext, "%s: %d " arg, __func__, __LINE__, ##__VA_ARGS__); \
     else \
         alog_fn("%s: %d " arg, __func__, __LINE__, ##__VA_ARGS__); \
 } while (0)

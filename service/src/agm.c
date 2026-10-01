@@ -48,6 +48,19 @@
 DltContext agm_dlt_ctx;
 #endif
 
+#ifdef USE_CLOG
+#include <clog.h>
+#include <clog_ids.h>
+#undef ON
+#undef OFF
+
+clog_context_t agmClogContext = NULL;
+
+#define AGM_CLOG_APP_NAME "AGM"
+#define AGM_CLOG_CONTEXT_NAME "SERV"
+#define AGM_CLOG_CONTEXT_DESC "AGM Service Core"
+#endif
+
 static bool agm_initialized = 0;
 static pthread_t ats_thread;
 
@@ -83,6 +96,18 @@ int agm_init()
 
     if (agm_initialized)
         goto exit;
+
+    #ifdef USE_CLOG
+    (void)CLOG_REGISTER_APP(CLOG_APP_AGM,
+                           AGM_CLOG_APP_NAME,
+                           "Audio Graph Manager");
+    agmClogContext = CLOG_REGISTER_CONTEXT(CLOG_ACTX_AGM_SERV,
+                                          AGM_CLOG_CONTEXT_NAME,
+                                          AGM_CLOG_CONTEXT_DESC,
+                                          CLOG_DIAG_SSID_NOT_AVAILABLE,
+                                          AGM_CLOG_APP_NAME,
+                                          AGM_CLOG_APP_NAME);
+    #endif
 
     pthread_attr_t tattr;
     struct sched_param param;
@@ -126,6 +151,14 @@ int agm_deinit()
     #ifdef USE_DLT
     DLT_UNREGISTER_CONTEXT(agm_dlt_ctx);
     DLT_UNREGISTER_APP();
+    #endif
+
+    #ifdef USE_CLOG
+    if (agmClogContext) {
+        (void)CLOG_UNREGISTER_CONTEXT(agmClogContext);
+        agmClogContext = NULL;
+    }
+    (void)CLOG_UNREGISTER_APP();
     #endif
     return 0;
 }
