@@ -37,11 +37,17 @@ service vendor.agm-service /vendor/bin/hw/vendor.qti.hardware.AGMIPC@1.0-service
   task_profiles ProcessCapacityHigh HighPerformance
   writepid /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks
 
+service agm-localsocket-backend /vendor/bin/agm_ls_be
+    class hal
+    user audio
+    group audio system
+
 service tdm-clock-output /vendor/bin/agmcap /dev/null -D 100 -d 127 -c 1 -r 48000 -b 16 -num_intf 1 -i TDM-LPAIF-TX-PRIMARY -skv 0xB1000001 -dkv 0xA3000011 -ikv 6
   class hal
   user audio
   group audio system
 
 on shutdown
+  stop agm-localsocket-backend
   stop tdm-clock-output
   stop vendor.agm-service
