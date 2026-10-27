@@ -60,6 +60,7 @@ pthread_mutex_t g_client_list_lock;
 bool g_client_list_init = false;
 
 extern struct listnode clbk_data_list;
+extern pthread_mutex_t clbk_data_list_lock;
 extern bool clbk_data_list_init;
 
 //initialize mutex
@@ -79,7 +80,7 @@ client_info *get_client_handle_from_list(pid_t pid)
 
     list_for_each(node, &g_client_list) {
         handle = node_to_item(node, client_info, list);
-        if (handle->pid == pid) {
+        if (handle->pid == pid && !handle->unregistered) {
             AGM_LOGV("%s: Found handle %p\n", __func__, handle);
             return handle;
         }
@@ -89,15 +90,25 @@ client_info *get_client_handle_from_list(pid_t pid)
 
 void agm_register_client(sp<IBinder> binder)
 {
+    pid_t pid = -1;
     client_info *client_handle = NULL;
-    pid_t pid = IPCThreadState::self()->getCallingPid();
     android::sp<IAGMClient> client_binder =
                                   android::interface_cast<IAGMClient>(binder);
+    IPCThreadState* ipc = IPCThreadState::self();
+    if (ipc != nullptr) {
+        pid = ipc->getCallingPid();
+    } else {
+        ALOGE("IPCThreadState::self() returned null");
+        return;
+    }
+
     Client_death_notifier = new client_death_notifier();
     if (IInterface::asBinder(client_binder) == NULL) {
         return;
     }
+
     IInterface::asBinder(client_binder)->linkToDeath(Client_death_notifier);
+
     AGM_LOGD("%s: Client registered and death notifier linked to AGM\n",
                                                               __func__);
     if (g_client_list_init == false) {
@@ -125,11 +136,19 @@ void agm_register_client(sp<IBinder> binder)
 
 void agm_add_session_obj_handle(uint64_t handle)
 {
+    pid_t pid = -1;
     client_info *client_handle = NULL;
     agm_client_session_handle *hndl = NULL;
+    IPCThreadState* ipc = IPCThreadState::self();
+    if (ipc != nullptr) {
+        pid = ipc->getCallingPid();
+    } else {
+        ALOGE("IPCThreadState::self() returned null");
+        return;
+    }
 
     client_handle =
-          get_client_handle_from_list(IPCThreadState::self()->getCallingPid());
+          get_client_handle_from_list(pid);
     if (client_handle == NULL) {
         AGM_LOGE("%s: Could not find client handle\n", __func__);
         return;
@@ -148,13 +167,22 @@ void agm_add_session_obj_handle(uint64_t handle)
 
 void agm_remove_session_obj_handle(uint64_t handle)
 {
+    pid_t pid = -1;
     client_info *client_handle = NULL;
     struct listnode *node = NULL;
     agm_client_session_handle *hndl = NULL;
     struct listnode *tempnode = NULL;
 
+    IPCThreadState* ipc = IPCThreadState::self();
+    if (ipc != nullptr) {
+        pid = ipc->getCallingPid();
+    } else {
+        ALOGE("IPCThreadState::self() returned null");
+        return;
+    }
+
     client_handle =
-          get_client_handle_from_list(IPCThreadState::self()->getCallingPid());
+          get_client_handle_from_list(pid);
     if (client_handle == NULL) {
         AGM_LOGE("%s: Could not find client handle\n", __func__);
         return;
@@ -173,34 +201,35 @@ void agm_remove_session_obj_handle(uint64_t handle)
 
 void agm_unregister_client(sp<IBinder> binder)
 {
-    android::sp<IAGMClient> client_binder =
-                                   android::interface_cast<IAGMClient>(binder);
     client_info *handle = NULL;
     struct listnode *tempnode = NULL;
     struct listnode *node = NULL;
 
     AGM_LOGV("%s: enter\n", __func__);
+    if (binder == NULL || g_client_list_init == false) {
+        AGM_LOGE("%s: invalid client binder or no client registered\n",
+                                                              __func__);
+        return;
+    }
+
     pthread_mutex_lock(&g_client_list_lock);
     list_for_each_safe(node, tempnode, &g_client_list) {
         handle = node_to_item(node, client_info, list);
-        if (handle->pid == IPCThreadState::self()->getCallingPid()) {
-            if (handle->Client_death_notifier != NULL) {
-                if (IInterface::asBinder(client_binder) != NULL) {
-                    IInterface::asBinder(client_binder)->unlinkToDeath(handle->Client_death_notifier);
-                }
-                handle->Client_death_notifier.clear();
-                handle->Client_death_notifier = NULL;
-                AGM_LOGV("%s: unlink to death %d\n", __func__, handle->pid);
-            }
-            list_remove(node);
-            handle->binder = NULL;
-            free(handle);
-            handle = NULL;
+        /* Match the token sent at REG_CLIENT, not just the calling pid */
+        if (IInterface::asBinder(handle->binder) == binder) {
+            /*
+             * Only mark the client; binderDied() releases its sessions,
+             * callbacks and binder. Releasing binder references here makes
+             * the driver send BR_RELEASE to a client that is usually
+             * exiting, and a binder thread spawned for it then crashes.
+             */
+            handle->unregistered = true;
+            AGM_LOGD("%s: client %d unregistered\n", __func__, handle->pid);
+            break;
         }
     }
-    AGM_LOGV("%s: exit\n", __func__);
-    client_binder = NULL;
     pthread_mutex_unlock(&g_client_list_lock);
+    AGM_LOGV("%s: exit\n", __func__);
 }
 
 void client_death_notifier::binderDied(const wp<IBinder>& who)
@@ -219,14 +248,33 @@ void client_death_notifier::binderDied(const wp<IBinder>& who)
         handle = node_to_item(node, client_info, list);
         if (IInterface::asBinder(handle->binder).get() == who.unsafe_get()) {
             if (clbk_data_list_init == true) {
+                struct listnode dead_list;
+
+                /*
+                 * Unlink the client's entries under clbk_data_list_lock.
+                 * ipc_cb() holds this lock while using an entry, so this
+                 * waits for an event in flight, and later events find no
+                 * entry and are dropped. Deregister from the sessions only
+                 * after unlocking: they take cb_pool_lock, which ipc_cb()
+                 * is called with.
+                 */
+                list_init(&dead_list);
+                pthread_mutex_lock(&clbk_data_list_lock);
                 list_for_each_safe(clbk_node, next, &clbk_data_list) {
                     clbk_data_obj_tmp = node_to_item(clbk_node, clbk_data, list);
                     if (clbk_data_obj_tmp->pid == handle->pid) {
-                        agm_session_register_cb(clbk_data_obj_tmp->session_id, NULL, clbk_data_obj_tmp->evnt, clbk_data_obj_tmp->client_data);
                         list_remove(&clbk_data_obj_tmp->list);
-                        clbk_data_obj_tmp->cb_binder = NULL;
-                        free(clbk_data_obj_tmp);
+                        list_add_tail(&dead_list, &clbk_data_obj_tmp->list);
                     }
+                }
+                pthread_mutex_unlock(&clbk_data_list_lock);
+
+                list_for_each_safe(clbk_node, next, &dead_list) {
+                    clbk_data_obj_tmp = node_to_item(clbk_node, clbk_data, list);
+                    agm_session_register_cb(clbk_data_obj_tmp->session_id, NULL, clbk_data_obj_tmp->evnt, clbk_data_obj_tmp->client_data);
+                    list_remove(&clbk_data_obj_tmp->list);
+                    clbk_data_obj_tmp->cb_binder = NULL;
+                    free(clbk_data_obj_tmp);
                 }
             }
 
