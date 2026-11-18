@@ -42,7 +42,7 @@ service agm-localsocket-backend /vendor/bin/agm_ls_be
     user audio
     group audio system
 
-service tdm-clock-output /vendor/bin/agmcap /dev/null -D 100 -d 127 -c 1 -r 48000 -b 16 -num_intf 1 -i TDM-LPAIF-TX-PRIMARY -skv 0xB1000001 -dkv 0xA3000011 -ikv 6
+service tdm-clock-output /vendor/bin/agmcap /dev/null -D 100 -d 101 -c 1 -r 48000 -b 16 -num_intf 1 -i TDM-LPAIF-TX-PRIMARY -skv 0xB1000001 -dkv 0xA3000011 -ikv 6
   class hal
   user audio
   group audio system
